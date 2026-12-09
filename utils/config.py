@@ -8,6 +8,8 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Literal
 
+NEW_API_CHECKIN_PATH = '/api/user/checkin'
+
 
 @dataclass
 class ProviderConfig:
@@ -21,40 +23,46 @@ class ProviderConfig:
 	api_user_key: str = 'new-api-user'
 	bypass_method: Literal['waf_cookies'] | None = None
 	waf_cookie_names: List[str] | None = None
+	use_proxy: bool = False
+	persist_profile: bool = False
 
 	def __post_init__(self):
 		required_waf_cookies = set()
 		if self.waf_cookie_names and isinstance(self.waf_cookie_names, List):
 			for item in self.waf_cookie_names:
-				name = "" if not item or not isinstance(item, str) else item.strip()
+				name = '' if not item or not isinstance(item, str) else item.strip()
 				if not name:
 					print(f'[WARNING] Found invalid WAF cookie name: {item}')
 					continue
 
 				required_waf_cookies.add(name)
-		
+
 		if not required_waf_cookies:
 			self.bypass_method = None
 
 		self.waf_cookie_names = list(required_waf_cookies)
 
 	@classmethod
-	def from_dict(cls, name: str, data: dict) -> 'ProviderConfig':
+	def from_dict(cls, name: str, data: dict, *, defaults: 'ProviderConfig | None' = None) -> 'ProviderConfig':
 		"""从字典创建 ProviderConfig
 
 		配置格式:
 		- 基础: {"domain": "https://example.com"}
-		- 完整: {"domain": "https://example.com", "login_path": "/login", "api_user_key": "x-api-user", "bypass_method": "waf_cookies", ...}
+		- 完整: {"domain": "https://example.com", "login_path": "/login", "use_proxy": true, ...}
 		"""
+		default_use_proxy = defaults.use_proxy if defaults else False
+		default_persist_profile = defaults.persist_profile if defaults else False
 		return cls(
 			name=name,
 			domain=data['domain'],
-			login_path=data.get('login_path', '/login'),
-			sign_in_path=data.get('sign_in_path', '/api/user/sign_in'),
-			user_info_path=data.get('user_info_path', '/api/user/self'),
-			api_user_key=data.get('api_user_key', 'new-api-user'),
-			bypass_method=data.get('bypass_method'),
-			waf_cookie_names = data.get('waf_cookie_names'),
+			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
+			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
+			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
+			api_user_key=data.get('api_user_key', defaults.api_user_key if defaults else 'new-api-user'),
+			bypass_method=data.get('bypass_method', defaults.bypass_method if defaults else None),
+			waf_cookie_names=data.get('waf_cookie_names', defaults.waf_cookie_names if defaults else None),
+			use_proxy=data.get('use_proxy', default_use_proxy),
+			persist_profile=data.get('persist_profile', default_persist_profile),
 		)
 
 	def needs_waf_cookies(self) -> bool:
@@ -80,11 +88,13 @@ class AppConfig:
 				name='anyrouter',
 				domain='https://anyrouter.top',
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				sign_in_path=NEW_API_CHECKIN_PATH,
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
+				use_proxy=False,
+				persist_profile=True,
 			),
 			'agentrouter': ProviderConfig(
 				name='agentrouter',
@@ -95,6 +105,8 @@ class AppConfig:
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc'],
+				use_proxy=True,
+				persist_profile=False,
 			),
 		}
 
@@ -111,7 +123,11 @@ class AppConfig:
 				# 解析自定义 providers,会覆盖默认配置
 				for name, provider_data in providers_data.items():
 					try:
-						providers[name] = ProviderConfig.from_dict(name, provider_data)
+						providers[name] = ProviderConfig.from_dict(
+							name,
+							provider_data,
+							defaults=providers.get(name),
+						)
 					except Exception as e:
 						print(f'[WARNING] Failed to parse provider "{name}": {e}, skipping')
 						continue
@@ -135,10 +151,13 @@ class AppConfig:
 class AccountConfig:
 	"""账号配置"""
 
-	cookies: dict | str
-	api_user: str
+	cookies: dict | str | None
+	api_user: str | None = None
+	token: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
+	email: str | None = None
+	password: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -146,7 +165,23 @@ class AccountConfig:
 		provider = data.get('provider', 'anyrouter')
 		name = data.get('name', f'Account {index + 1}')
 
-		return cls(cookies=data['cookies'], api_user=data['api_user'], provider=provider, name=name if name else None)
+		return cls(
+			cookies=data.get('cookies'),
+			api_user=data.get('api_user'),
+			token=data.get('token'),
+			provider=provider,
+			name=name if name else None,
+			email=data.get('email'),
+			password=data.get('password'),
+		)
+
+	def has_access_token(self) -> bool:
+		"""是否配置了访问令牌登录"""
+		return bool(self.token)
+
+	def has_login_credentials(self) -> bool:
+		"""是否配置了邮箱密码登录"""
+		return bool(self.email and self.password)
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
@@ -162,7 +197,12 @@ def load_accounts_config() -> list[AccountConfig] | None:
 
 	try:
 		accounts_data = json.loads(accounts_str)
+	except json.JSONDecodeError as e:
+		print(f'ERROR: ANYROUTER_ACCOUNTS JSON 解析失败: {e}')
+		print('HINT: 常见原因 - 末尾多余逗号、使用了单引号、包含注释、或换行格式问题')
+		return None
 
+	try:
 		if not isinstance(accounts_data, list):
 			print('ERROR: Account configuration must use array format [{}]')
 			return None
@@ -173,8 +213,19 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if 'cookies' not in account_dict or 'api_user' not in account_dict:
-				print(f'ERROR: Account {i + 1} missing required fields (cookies, api_user)')
+			has_token = bool(account_dict.get('token'))
+			has_login = account_dict.get('email') and account_dict.get('password')
+
+			if 'api_user' not in account_dict and not (has_login or has_token):
+				print(
+					f'ERROR: Account {i + 1} missing required field (api_user) - only email+password or access token login can omit it'
+				)
+				return None
+
+			has_cookies = 'cookies' in account_dict and account_dict['cookies']
+
+			if not has_cookies and not has_login and not has_token:
+				print(f'ERROR: Account {i + 1} must have cookies, email+password, or an access token')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:
